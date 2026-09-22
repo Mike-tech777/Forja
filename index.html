@@ -1603,7 +1603,7 @@ const okDate = s => typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s);
 const okId = s => typeof s === 'string' && /^[A-Za-z0-9_-]{1,60}$/.test(s);
 function emptyDB(){
   return { v:2, updatedAt:0, entries:[], custom:[], recents:[], routines:[],
-    cardio:[], swim:[], wods:[], phases:[], cycle:[], weight:[], measures:[], photos:[], sleep:[], food:[], meals:[], myfoods:[], days:[], exnotes:{}, exbar:{}, p531:{}, prefs:{ rest:2 }, profile:null, lastBackup:0 };
+    cardio:[], swim:[], wods:[], phases:[], cycle:[], weight:[], measures:[], photos:[], sleep:[], food:[], meals:[], myfoods:[], days:[], exnotes:{}, exbar:{}, exuni:{}, p531:{}, prefs:{ rest:2 }, profile:null, lastBackup:0 };
 }
 function sanitizeDB(d){
   if (!d || typeof d !== 'object') return emptyDB();
@@ -1749,6 +1749,14 @@ function sanitizeDB(d){
       if (okId(k) && isFinite(v) && v >= 1 && v <= 60) exbar[k] = Math.round(v * 100) / 100;
     }
   }
+  /* unilateral a mano: 1 = lo registras por lados, 0 = a la vez. Manda sobre el valor
+     de fábrica del catálogo, así que también sirve para apagarlo en un ejercicio marcado */
+  const exuni = {};
+  if (d.exuni && typeof d.exuni === 'object') {
+    for (const k of Object.keys(d.exuni).slice(0, 500)) {
+      if (okId(k)) exuni[k] = d.exuni[k] ? 1 : 0;
+    }
+  }
   const p531 = {};
   if (d.p531 && typeof d.p531 === 'object') {
     for (const k of Object.keys(d.p531).slice(0, 200)) {
@@ -1791,7 +1799,7 @@ function sanitizeDB(d){
       meals:[3,4,5,6].indexOf(+p.meals) > -1 ? +p.meals : 4,
     };
   }
-  return { v:2, updatedAt:+d.updatedAt || 0, entries, custom, recents, routines, cardio, swim, wods, phases, cycle, weight, measures, photos, sleep, food, meals, myfoods, days, exnotes, exbar, p531, prefs, profile, lastBackup:+d.lastBackup || 0 };
+  return { v:2, updatedAt:+d.updatedAt || 0, entries, custom, recents, routines, cardio, swim, wods, phases, cycle, weight, measures, photos, sleep, food, meals, myfoods, days, exnotes, exbar, exuni, p531, prefs, profile, lastBackup:+d.lastBackup || 0 };
 }
 function dataCount(d){
   return d.entries.length + d.custom.length + d.cardio.length + d.swim.length +
@@ -2277,6 +2285,14 @@ function mondayOf(dt){ const d = new Date(dt); const wd = (d.getDay()+6)%7; d.se
 
 function allEx(){ return EXBASE.concat(db.custom); }
 function exById(id){ return allEx().find(e => e.id === id) || null; }
+/* ¿este ejercicio se apunta por lados? El catálogo trae unos cuantos marcados de fábrica
+   (ex.uni), pero cualquiera se puede pasar a unilateral desde su hoja de series —y al revés—.
+   Ese interruptor a mano (db.exuni) manda siempre sobre el valor de fábrica. */
+function exUni(ex){
+  if (!ex) return false;
+  const o = db.exuni ? db.exuni[ex.id] : undefined;
+  return o === undefined ? !!ex.uni : !!o;
+}
 function entriesOn(d){ return db.entries.filter(e => e.d === d); }
 function historyOf(exId){ return db.entries.filter(e => e.ex === exId && e.sets.length).sort((a,b) => a.d < b.d ? -1 : 1); }
 /* las series de calentamiento (c:1) no puntúan: ni PRs, ni 1RM, ni rangos.
@@ -2291,7 +2307,31 @@ function est1RM(w,r,e){
   const rir = (e >= 6 && e <= 10) ? (10 - e) : 0;   // el RPE dice cuántas te quedaban: sumarlas afina el 1RM estimado
   return w * (1 + Math.min(r + rir, 12) / 30);
 }
-function best1RM(sets){ const ss = workSets(sets); return ss.length ? Math.max.apply(null, ss.map(s => est1RM(s.w, s.r, s.e))) : 0; }
+function best1RM(sets){ const ss = workSets(sets); return ss.length ? Math.max.apply(null, ss.map(s => est1RM(s.w, s.r, rpeOf(s)))) : 0; }
+/* ── ESFUERZO (RPE) ──────────────────────────────────────────────────────────
+   Diez por veinte kilos a RPE 10 y a RPE 7 no son la misma serie: en la segunda
+   te sobraban tres repeticiones. Por eso el esfuerzo entra en tres sitios:
+   · el 1RM estimado (arriba: las reps que te quedaban se suman),
+   · el objetivo de la próxima sesión (si te sobró, se sube el peso),
+   · y el progreso, donde bajar el RPE haciendo lo mismo ya cuenta como subir.  */
+function rpeOf(s){ return s.f ? 10 : (+s.e || 0); }   // «al fallo» es un 10 aunque no lo puntúes; 0 = no lo apuntaste
+/* esfuerzo medio de una sesión: solo series efectivas y solo las que llevan RPE */
+function sesRpe(en){
+  const ss = workSets(en.sets).filter(s => rpeOf(s) > 0);
+  return ss.length ? ss.reduce((a,s) => a + rpeOf(s), 0) / ss.length : 0;
+}
+/* 1RM «a secas», sin descontar las reps que te sobraban. Sirve para comparar sesiones
+   entre sí: si en una apuntaste el RPE y en otra no, el salto sería falso. */
+function best1RMraw(sets){ const ss = workSets(sets); return ss.length ? Math.max.apply(null, ss.map(s => est1RM(s.w, s.r, 0))) : 0; }
+/* tendencia del esfuerzo en una tanda de sesiones: cuánto ha bajado el RPE medio
+   de la primera que lo lleva a la última. Positivo = ahora te cuesta menos. */
+function rpeTrend(hist){
+  const rs = hist.map(sesRpe);
+  let iF = -1, iL = -1;
+  for (let i = 0; i < rs.length; i++) if (rs[i] > 0) { if (iF < 0) iF = i; iL = i; }
+  if (iF < 0 || iL <= iF) return null;
+  return { de: rs[iF], a: rs[iL], d: Math.round((rs[iF] - rs[iL]) * 10) / 10 };
+}
 function prWeight(exId){ const h = historyOf(exId); return h.length ? Math.max.apply(null, h.map(e => maxW(e.sets))) : 0; }
 function prReps(exId){ const h = historyOf(exId); return h.length ? Math.max.apply(null, h.map(e => maxR(e.sets))) : 0; }
 function entryVol(en){ const ex = exById(en.ex); return ex && ex.iso ? 0 : vol(en.sets); }
@@ -3028,10 +3068,12 @@ function closeDetail(){
   S.detailReturn = null;
   if (back && routineById(back)) setTimeout(() => openRoutine(back), 160);
 }
-function metricOpts(ex){
+function metricOpts(ex, hist){
   if (ex.iso) return [['tiempo','Tiempo máx'], ['ttotal','Tiempo total']];
   const opts = [['peso','Peso máx'], ['rm','1RM est.'], ['volumen','Volumen']];
   if (ex.q === 'corporal') opts.push(['reps','Reps máx']);
+  /* la curva del esfuerzo solo tiene sentido con dos sesiones puntuadas o más */
+  if (hist && hist.filter(en => sesRpe(en) > 0).length >= 2) opts.push(['rpe','Esfuerzo']);
   return opts;
 }
 function metricValue(en, m){
@@ -3039,6 +3081,7 @@ function metricValue(en, m){
   if (m === 'rm') return best1RM(en.sets);
   if (m === 'reps' || m === 'tiempo') return maxR(en.sets);
   if (m === 'ttotal') return entrySecs(en);
+  if (m === 'rpe') return sesRpe(en);
   return vol(en.sets);
 }
 function sideStats(hist, iso){
@@ -3274,9 +3317,18 @@ function renderDetail(){
     html += '<div class="empty" style="padding:20px"><div class="t">Todavía sin gráfica</div>' +
       '<div class="s">Registra al menos dos sesiones para ver tu curva de sobrecarga progresiva.</div></div>';
   } else {
-    html += '<div class="seg">' + metricOpts(ex).map(([k,l]) =>
+    const opts = metricOpts(ex, hist);
+    if (!opts.some(o => o[0] === S.metric)) S.metric = opts[0][0];   // p. ej. venías de «Esfuerzo» y aquí no lo hay
+    html += '<div class="seg">' + opts.map(([k,l]) =>
       '<button class="' + (S.metric === k ? 'on' : '') + '" onclick="setMetric(\'' + k + '\')">' + l + '</button>').join('') + '</div>';
     html += '<div class="chartwrap" id="dchart"></div>';
+    if (S.metric === 'rpe') {
+      const rt = rpeTrend(hist);
+      html += '<div class="note">Cómo te costó cada sesión (RPE medio de las series puntuadas). ' +
+        (rt && rt.d >= 0.5 ? 'Bajar de @' + NF.format(rt.de) + ' a @' + NF.format(rt.a) + ' con el mismo trabajo <b>es progreso</b>, aunque el peso no se haya movido.'
+         : rt && rt.d <= -0.5 ? 'Te está costando más que al principio: si el peso no ha subido, mira descanso y sueño.'
+         : 'Cuanto más baja la línea con los mismos kilos, más fuerte estás.') + '</div>';
+    }
   }
   html += '</div>';
 
@@ -3299,10 +3351,12 @@ function renderDetail(){
   $('#screen-detail').innerHTML = html;
 
   if (hist.length >= 2) {
-    const unit = (S.metric === 'reps') ? 'reps' : (S.metric === 'tiempo' || S.metric === 'ttotal') ? 's' : 'kg';
-    const data = hist.map(en => ({ l: fmtCorta(en.d), v: Math.round(metricValue(en, S.metric)*10)/10 }));
-    const marks = S.metric === 'peso' ? hist.map((en, i) => prDates.has(en.d) ? i : -1).filter(i => i >= 0) : null;
-    drawLine($('#dchart'), data, c, unit, marks);
+    /* el esfuerzo solo se dibuja con las sesiones que llevan RPE: las demás no valen cero */
+    const hs = S.metric === 'rpe' ? hist.filter(en => sesRpe(en) > 0) : hist;
+    const unit = S.metric === 'rpe' ? 'RPE' : (S.metric === 'reps') ? 'reps' : (S.metric === 'tiempo' || S.metric === 'ttotal') ? 's' : 'kg';
+    const data = hs.map(en => ({ l: fmtCorta(en.d), v: Math.round(metricValue(en, S.metric)*10)/10 }));
+    const marks = S.metric === 'peso' ? hs.map((en, i) => prDates.has(en.d) ? i : -1).filter(i => i >= 0) : null;
+    if (data.length >= 2) drawLine($('#dchart'), data, c, unit, marks);
   }
 }
 function deleteCustom(exId){
@@ -3937,6 +3991,22 @@ function weekTonnage(){
   return Math.round(kg);
 }
 function fmtTon(kg){ return kg >= 1000 ? NF.format(Math.round(kg / 100) / 10) + ' t' : NF0.format(kg) + ' kg'; }
+/* esfuerzo medio de la semana: cuántas series llevan RPE y a qué nivel las estás llevando */
+function weekRpe(){
+  const c = new Date(); c.setDate(c.getDate() - 6); const cS = dstr(c);
+  let n = 0, sum = 0;
+  for (const en of db.entries) {
+    if (en.d < cS) continue;
+    for (const s of workSets(en.sets)) { const e = rpeOf(s); if (e) { sum += e; n++; } }
+  }
+  return { n, avg: n ? sum / n : 0 };
+}
+/* lectura del esfuerzo semanal: ni vivir en el fallo ni dejarse medio depósito */
+function rpeCoach(avg){
+  if (avg >= 9.3) return 'Casi todas tus series acaban al límite. Dejar 1-2 repeticiones en recámara (RPE 8) estimula prácticamente igual y te deja llegar entero a la siguiente sesión.';
+  if (avg <= 6.8) return 'Te estás dejando bastantes repeticiones dentro. Acércate a RPE 8 (parar con 2 en recámara) en las series buenas: ahí es donde el músculo se entera.';
+  return 'Esfuerzo en el punto dulce (RPE 7,5-9): estímulo alto sin cavar un pozo de fatiga.';
+}
 /* resumen de la semana en lenguaje llano (para el que no quiere interpretar gráficas) */
 function weekSummaryHTML(){
   const c = new Date(); c.setDate(c.getDate() - 6); const cS = dstr(c);
@@ -3944,16 +4014,19 @@ function weekSummaryHTML(){
   const ws = weeklySets(); let series = 0; for (const g in ws) series += ws[g];
   const car = (db.cardio || []).filter(x => x.d >= cS).length + (db.swim || []).filter(x => x.d >= cS).length;
   const ton = weekTonnage();
+  const esf = weekRpe();
   const frase = nd === 0 ? 'Aún no has entrenado esta semana. Un solo día basta para arrancar.'
     : nd === 1 ? 'Una sesión esta semana. ¡Bien! A por la siguiente.'
     : 'Llevas ' + nd + ' sesiones esta semana. Así se construye.';
   const bits = ['<b>' + nd + '</b> ' + (nd === 1 ? 'día de pesas' : 'días de pesas')];
   if (series) bits.push('<b>' + series + '</b> series');
   if (ton > 0) bits.push('<b>' + fmtTon(ton) + '</b> movidas');
+  if (esf.n >= 4) bits.push('esfuerzo medio <b>@' + NF.format(Math.round(esf.avg * 10) / 10) + '</b>');
   if (car) bits.push('<b>' + car + '</b> de cardio');
   return '<div class="h2">Tu semana</div><div class="card"><div style="font-size:14px;color:var(--ink);line-height:1.5">' + frase + '</div>' +
     '<div class="note" style="margin-top:8px">' + bits.join(' · ') + '</div>' +
-    hintHTML('«Series» son las efectivas (sin calentamientos): la mayoría de músculos crece con 10-20 por semana. El «tonelaje» es el peso total levantado (kg × reps): útil para ver de una semana a otra si haces más trabajo.') + '</div>';
+    (esf.n >= 8 ? '<div class="note" style="margin-top:6px">' + rpeCoach(esf.avg) + '</div>' : '') +
+    hintHTML('«Series» son las efectivas (sin calentamientos): la mayoría de músculos crece con 10-20 por semana. El «tonelaje» es el peso total levantado (kg × reps): útil para ver de una semana a otra si haces más trabajo. El «esfuerzo medio» es el RPE de las series que puntúas: mueve el mismo trabajo con menos RPE y estarás más fuerte aunque el peso no cambie.') + '</div>';
 }
 /* semanas naturales distintas con al menos un entreno (para premiar la constancia estable) */
 function weeksActive(){
@@ -4048,45 +4121,62 @@ function renderProgreso(){
     /* el progreso no es solo el peso: las series también cuentan (volumen por sesión) */
     const volSes = en => ex.iso ? entrySecs(en) : (useReps ? en.sets.reduce((a, s) => a + (s.c ? 0 : s.r), 0) : vol(en.sets));
     const vols = h12.map(volSes);
-    const cur = vals[vals.length - 1], first = vals[0];
-    const pct = first > 0 ? Math.round((cur - first) / first * 100) : 0;
+    const cur = vals[vals.length - 1];
+    /* Para el % de fuerza se comparan sesiones «a secas» (sin descontar el RPE): si
+       una lleva esfuerzo apuntado y la otra no, el salto sería del apunte, no tuyo.
+       El esfuerzo va aparte, en su propia señal. */
+    const bases = h12.map(en => (ex.iso || useReps) ? maxR(en.sets) : Math.round(best1RMraw(en.sets) * 10) / 10);
+    const first = bases[0];
+    const pct = first > 0 ? Math.round((bases[bases.length - 1] - first) / first * 100) : 0;
     const pctVol = vols[0] > 0 ? Math.round((vols[vols.length - 1] - vols[0]) / vols[0] * 100) : 0;
-    return { ex, hist, useReps, vals, cur, first, pct, pctVol, best: Math.max(pct, pctVol) };
+    /* tercera señal: mismas cifras con menos esfuerzo también es progreso */
+    const rt = ex.iso ? null : rpeTrend(h12);
+    const mejorRpe = !!(rt && rt.d >= 0.5 && pct >= 0);
+    const peorRpe = !!(rt && rt.d <= -0.5 && pct <= 0);
+    return { ex, hist, useReps, vals, bases, cur, first, pct, pctVol, rt, mejorRpe, peorRpe,
+      best: Math.max(pct, pctVol), sube: pct > 0 || pctVol > 0 || mejorRpe };
   });
   const conDelta = cards.filter(c => c.vals.length >= 2);
   if (cards.length) {
     if (conDelta.length) {
-      const subiendo = conDelta.filter(c => c.best > 0).length;
+      const subiendo = conDelta.filter(c => c.sube).length;
       const avg = Math.round(conDelta.reduce((a,c) => a + c.best, 0) / conDelta.length);
       const mejor = conDelta.slice().sort((a,b) => b.best - a.best)[0];
+      const nEsf = conDelta.filter(c => c.mejorRpe).length;
       html += '<div class="hero"><div class="hl">Sobrecarga progresiva</div>' +
         '<div class="hv">' + subiendo + '<small>/' + conDelta.length + ' subiendo</small></div>' +
-        '<div class="hs">' + (avg > 0 ? '+' + avg + ' % de media' : 'Toca subir el listón') +
-        (mejor && mejor.best > 0 ? ' · mejor: ' + esc(mejor.ex.n) + ' +' + mejor.best + ' %' : '') + '</div></div>';
+        '<div class="hs">' + (avg > 0
+          ? '+' + avg + ' % de media' + (mejor && mejor.best > 0 ? ' · mejor: ' + esc(mejor.ex.n) + ' +' + mejor.best + ' %' : '')
+          : nEsf ? (nEsf === 1 ? 'Un ejercicio te cuesta menos' : nEsf + ' ejercicios te cuestan menos') + ' esfuerzo que al empezar'
+          : 'Toca subir el listón') + '</div></div>';
     } else {
       html += '<div class="hero"><div class="hl">Sobrecarga progresiva</div>' +
         '<div class="hv" style="font-size:23px">Sigue registrando</div>' +
         '<div class="hs">Repite tus ejercicios y aquí verás, ejercicio a ejercicio, si vas subiendo peso o repeticiones.</div></div>';
     }
     html += '<div class="h2">Tus levantamientos · ¿estás subiendo?' +
-      '<button class="linkbtn" style="padding:0 4px" onclick="toast(\'Cuentas como «subiendo» si mejora tu 1RM estimado (más peso o más reps, fórmula de Epley) o tu volumen por sesión (series × reps × kg): hacer más series también es progreso.\')" aria-label="Cómo se mide el progreso">?</button></div><div class="sparkgrid">';
+      '<button class="linkbtn" style="padding:0 4px" onclick="toast(\'Cuentas como «subiendo» con cualquiera de las tres: más fuerza (1RM estimado: más peso o más reps), más volumen por sesión (series × reps × kg) o menos esfuerzo — si haces lo mismo con un RPE más bajo, has mejorado aunque el peso no se mueva.\')" aria-label="Cómo se mide el progreso">?</button></div><div class="sparkgrid">';
     for (const c of cards) {
       const ex = c.ex, col = GRUPOS[ex.g].c;
       const big = ex.iso ? fmtSec(c.cur) + '<small> máx</small>'
         : c.useReps ? c.cur + '<small> reps máx</small>'
         : fmtKg(Math.round(c.cur * 2) / 2) + '<small> kg · 1RM est.</small>';
       let deltaTxt = c.hist.length + ' sesiones';
-      if (c.vals.length >= 2 && (c.pct !== 0 || c.pctVol !== 0)) {
+      if (c.vals.length >= 2 && (c.pct !== 0 || c.pctVol !== 0 || c.mejorRpe || c.peorRpe)) {
         const fu = c.pct !== 0 ? '<span class="' + (c.pct > 0 ? 'up' : 'dn') + '">' + (c.pct > 0 ? '▲ +' : '▼ ') + c.pct + ' %</span>' : '';
         const vo = c.pctVol !== 0 ? '<span class="' + (c.pctVol > 0 ? 'up' : 'dn') + '">' + (c.pctVol > 0 ? '+' : '') + c.pctVol + ' % vol.</span>' : '';
-        const bits = [fu, vo].filter(Boolean);
+        /* esfuerzo: bajar el RPE sin perder fuerza es progreso; subirlo sin ganarla, aviso */
+        const es = (c.mejorRpe || c.peorRpe)
+          ? '<span class="' + (c.mejorRpe ? 'up' : 'dn') + '">' + (c.mejorRpe ? '▼' : '▲') + ' esf. ' + NF.format(c.rt.de) + '→' + NF.format(c.rt.a) + '</span>'
+          : '';
+        const bits = [fu, vo, es].filter(Boolean);
         deltaTxt = bits.join(' · ') + (bits.length < 2 ? ' en ' + c.vals.length + ' sesiones' : '');
       }
       html += '<button class="sparkcard" onclick="openDetail(\'' + ex.id + '\')">' +
         '<span class="sn2">' + esc(ex.n) + '</span>' +
         '<div class="sv2">' + big + '</div>' +
         '<div class="sd2">' + deltaTxt + '</div>' +
-        sparkSVG(c.vals, col) + '</button>';
+        sparkSVG(c.bases, col) + '</button>';   // la curva, con la misma vara que el %
     }
     html += '</div>';
   }
@@ -5250,7 +5340,7 @@ function openLog(exId, date){
   S.logEx = exId;
   S.logDate = date || todayStr();
   const ex = exById(exId);
-  S.setSide = ex && ex.uni ? 'I' : 'B';
+  S.setSide = exUni(ex) ? 'I' : 'B';
   S.setFail = false;
   S.setWarm = false;
   S.setRpe = 0;
@@ -5298,16 +5388,27 @@ function buildLogSheet(){
       if (pMaxR > 0) goal = 'Objetivo: aguanta más de ' + fmtSec(pMaxR);
     } else if (pMax > 0) {
       const top = workSets(prev.sets).reduce((a, s) => (!a || s.w > a.w) ? s : a, null);
-      const alLimite = top && (top.f || (top.e && top.e >= 9.5));
+      const esf = top ? rpeOf(top) : 0;                    // esfuerzo real de la serie más pesada
+      const alLimite = esf >= 9.5;
       const topR = top ? top.r : pMaxR;
       const inc = ex.q === 'mancuerna' ? 2 : 2.5;
-      /* doble progresión: sube reps hasta 12 y entonces sube el peso; si fue al límite, consolida */
+      /* Autorregulación: manda lo que te costó. Diez repeticiones a RPE 7 dejan tres en
+         recámara — ahí toca subir peso ya, no sumar una rep. Sin RPE apuntado se sigue la
+         doble progresión de siempre: sube reps hasta 12 y entonces sube el peso. */
       if (alLimite) {
-        goal = 'Objetivo: consolida ' + fmtKg(pMax) + ' kg — la última vez fue al límite';
+        goal = 'Objetivo: consolida ' + fmtKg(pMax) + ' kg — la última vez fue al límite' + (esf >= 10 && !top.f ? ' (RPE 10)' : '');
+      } else if (esf && esf <= 7) {
+        const sobran = Math.round(10 - esf);               // reps que te quedaban según el RPE
+        const salto = sobran >= 4 ? inc * 2 : inc;
+        goal = 'Objetivo: sube a ' + fmtKg(pMax + salto) + ' kg — con ' + fmtKg(pMax) +
+          ' te sobraron ~' + sobran + ' reps (RPE ' + NF.format(esf) + ')';
       } else if (topR >= 12) {
         goal = 'Objetivo: sube a ' + fmtKg(pMax + inc) + ' kg — ya dominas 12+ reps con ' + fmtKg(pMax);
+      } else if (esf >= 9) {
+        goal = 'Objetivo: repite ' + fmtKg(pMax) + ' kg × ' + topR + ' reps más sueltas — ibas a RPE ' + NF.format(esf) + ', casi al tope';
       } else {
-        goal = 'Objetivo: ' + fmtKg(pMax) + ' kg × ' + (topR + 1) + ' reps (suma una); al llegar a 12, sube el peso';
+        goal = 'Objetivo: ' + fmtKg(pMax) + ' kg × ' + (topR + 1) + ' reps (suma una)' +
+          (esf ? ' — a RPE ' + NF.format(esf) + ' aún te queda margen' : '; al llegar a 12, sube el peso');
       }
     } else if (pMaxR > 0) {
       goal = 'Objetivo: haz más de ' + pMaxR + ' repeticiones';
@@ -5368,10 +5469,13 @@ function buildLogSheet(){
     html += '<div class="note" id="plates" style="text-align:center;margin:-2px 0 14px"></div>';
   }
 
-  /* opciones avanzadas: lado solo si el ejercicio es a un lado; RPE en una fila compacta */
+  /* opciones avanzadas: «Unilateral» enciende el registro por lados en ESTE ejercicio
+     (se recuerda) y solo entonces salen izquierda/derecha; RPE en una fila compacta */
+  const uni = exUni(ex);
   if (adv) {
     html += '<div class="flagrow" style="margin-top:2px;justify-content:center">' +
-      (ex.uni
+      '<button class="chip unichip' + (uni ? ' on' : '') + '" onclick="toggleExUni()">Unilateral</button>' +
+      (uni
         ? '<button class="chip sidechip' + (S.setSide === 'I' ? ' on' : '') + '" data-sd="I" onclick="setSide(\'I\')">Izquierda</button>' +
           '<button class="chip sidechip' + (S.setSide === 'D' ? ' on' : '') + '" data-sd="D" onclick="setSide(\'D\')">Derecha</button>'
         : '') +
@@ -5385,13 +5489,13 @@ function buildLogSheet(){
       html += '<div class="row" style="gap:7px;align-items:center;margin-top:12px">' +
         '<span style="font-size:11px;letter-spacing:1.2px;text-transform:uppercase;color:var(--ink3);font-weight:700">RPE</span>' +
         '<span style="font-size:11px;color:var(--ink3)">esfuerzo 1–10 · opcional</span>' +
-        '<button class="linkbtn" style="padding:0 6px" onclick="toast(\'RPE: esfuerzo percibido del 1 al 10 (10 = no podías hacer ni una rep más).\')" aria-label="Qué significa RPE">?</button></div>' +
+        '<button class="linkbtn" style="padding:0 6px" onclick="toast(\'RPE = lo que te costó la serie. 10 = ni una repetición más; 8 = te quedaban 2; 7 = te quedaban 3. Y cuenta: afina tu 1RM estimado, marca el objetivo de la próxima sesión y bajar el esfuerzo con el mismo peso ya es progreso.\')" aria-label="Qué significa RPE">?</button></div>' +
         '<div class="rperow">' +
         [0, 6, 6.5, 7, 7.5, 8, 8.5, 9, 9.5, 10].map(v =>
           '<button class="chip rpechip' + (S.setRpe === v && (v || !S.setRpe) ? ' on' : '') + '" data-rpe="' + v + '" onclick="setRpe(' + v + ')">' + (v ? NF.format(v) : '—') + '</button>'
         ).join('') + '</div>';
     }
-  } else if (ex.uni) {
+  } else if (uni) {
     /* en sencillo, un ejercicio a un lado sigue necesitando el selector de lado */
     html += '<div class="flagrow" style="justify-content:center">' +
       '<button class="chip sidechip' + (S.setSide === 'I' ? ' on' : '') + '" data-sd="I" onclick="setSide(\'I\')">Izquierda</button>' +
@@ -5420,12 +5524,12 @@ function buildLogSheet(){
   }
   /* glosario fijo en una línea (pedido del panel v14: que no sea un toast que se va) */
   if (adv) {
-    html += '<div class="note" style="text-align:center;margin:8px 0 0;font-size:11px">Al fallo = ni una rep más · Calent. = serie suave, no cuenta para récords · todo opcional.</div>';
+    html += '<div class="note" style="text-align:center;margin:8px 0 0;font-size:11px">Unilateral = apuntas izquierda y derecha por separado · RPE = cuánto te costó (8 = te quedaban 2) · Al fallo = ni una rep más · Calent. = serie suave, no cuenta para récords · todo opcional.</div>';
   }
   html += '<div class="row" style="gap:2px;margin-top:6px;justify-content:center;flex-wrap:wrap">' +
     '<button class="linkbtn" onclick="openDetailFromLog()">Historial completo</button>' +
     '<button class="linkbtn" onclick="editExNote()">' + (db.exnotes[ex.id] ? 'Editar nota' : 'Añadir nota') + '</button>' +
-    '<button class="linkbtn" onclick="toggleLogAdv()">' + (adv ? 'Menos opciones' : '⚙ Más opciones · RPE, al fallo…') + '</button>' +
+    '<button class="linkbtn" onclick="toggleLogAdv()">' + (adv ? 'Menos opciones' : '⚙ Más opciones · unilateral, RPE, al fallo…') + '</button>' +
   '</div>';
   if (adv && !iso && !esCorporal && !st531) html += p531PanelHTML(ex);   // solo el enlace «Activar» (el panel activo ya sale arriba)
   if (entry) {
@@ -5445,6 +5549,20 @@ function buildLogSheet(){
 function setSide(sd){
   S.setSide = sd;
   document.querySelectorAll('#sheet-log .sidechip').forEach(b => b.classList.toggle('on', b.dataset.sd === sd));
+}
+/* unilateral por ejercicio: se recuerda, así que solo lo enciendes una vez.
+   Las series ya apuntadas no se tocan: cada una guarda su lado (o ninguno). */
+function toggleExUni(){
+  const ex = exById(S.logEx);
+  if (!ex) return;
+  const on = !exUni(ex);
+  db = { ...db, exuni: { ...(db.exuni || {}), [ex.id]: on ? 1 : 0 } };
+  saveDB();
+  S.setSide = on ? 'I' : 'B';
+  buildLogSheet();
+  toast(on
+    ? '«' + ex.n + '»: ahora apuntas izquierda y derecha por separado'
+    : '«' + ex.n + '»: vuelve a apuntarse de una sola vez');
 }
 function toggleFail(){
   S.setFail = !S.setFail;
@@ -8617,14 +8735,16 @@ initStorage().then(() => cloudStartupSync());
 if (navigator.storage && navigator.storage.persist) { navigator.storage.persist().catch(() => {}); }
 
 /* ══════════════ ACTUALIZACIONES: pop-up de aviso y de novedades ══════════════ */
-const APP_VERSION = 20;
+const APP_VERSION = 21;
 const NOVEDADES = [
-  'Hoja de series más limpia: peso y reps arriba, opciones avanzadas recogidas, RPE en una sola fila y sin chips que no pintan nada en tu ejercicio',
-  'Con un panel abierto, el fondo ya no se mueve al deslizar el dedo: solo te desplazas dentro del panel',
-  '«Historial completo» ya no deja la rutina encima de la pantalla: al cerrar el historial, la rutina vuelve sola',
-  'Hitos rediseñados: nombre, nivel y barra de avance hacia el siguiente, sin textos montados',
-  'El progreso ahora también cuenta las series: si mueves más volumen (series × reps × kg) cuentas como «subiendo», aunque el peso no cambie',
-  'La app ya no puede desplazarse de lado: solo movimiento vertical, también con la letra grande. Y el nombre de la comida sale vacío de verdad, con su pista en gris',
+  'Vuelve el <b>unilateral</b>, y ahora en cualquier ejercicio: ábrelo, toca «Más opciones» y enciende «Unilateral» para apuntar izquierda y derecha por separado',
+  'Se recuerda por ejercicio: lo enciendes una vez y esa hoja ya te sale siempre con Izquierda / Derecha, alternando lado solo tras cada serie',
+  'También se puede apagar en los que venían marcados de fábrica (jalón unilateral, prensa a una pierna…) si prefieres apuntarlos de una vez',
+  'Tus series ya apuntadas no se tocan, y el «Balance izquierda / derecha» de cada ejercicio sigue midiendo tu simetría con ellas',
+  'El <b>esfuerzo (RPE) ya cuenta para el progreso</b>: 10×20 kg a RPE 7 no es lo mismo que a RPE 10 — si mueves lo mismo con menos esfuerzo, subes, aunque el peso no se mueva',
+  'El objetivo de la próxima sesión se autorregula: si la última serie fue a RPE 7 te dice que subas peso (y cuánto), y si fue al límite te dice que consolides',
+  'Progreso con tres señales por ejercicio: fuerza, volumen y esfuerzo. Y el % ya no da saltos falsos por empezar a apuntar el RPE: se compara siempre con la misma vara',
+  'Nueva gráfica «Esfuerzo» en cada ejercicio y esfuerzo medio de la semana en «Tu semana», con aviso si vives en el fallo o si te dejas demasiadas reps dentro',
 ];
 function showUpdPop(opts){
   const pop = $('#updpop');
